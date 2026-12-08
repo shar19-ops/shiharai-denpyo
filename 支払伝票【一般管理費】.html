@@ -439,6 +439,13 @@
   #crop-canvas { touch-action: none; max-width: 100%; display: block; cursor: crosshair; }
   /* 金額欄（桁区切り付きの文字の欄）は右寄せ */
   input.amount-input { text-align: right; }
+
+/* 保存ファイルのドロップ (2026-12-08) */
+.slip-drop-overlay { position: fixed; inset: 0; z-index: 99999; display: flex; align-items: center; justify-content: center; background: rgba(31, 63, 143, 0.18); pointer-events: none; }
+.slip-drop-overlay[hidden] { display: none; }
+.slip-drop-overlay-box { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 56px; border: 3px dashed #1f3f8f; border-radius: 12px; background: #fff; color: #1f3f8f; font-size: 26px; font-weight: bold; }
+.slip-drop-overlay-box small { font-size: 14px; font-weight: normal; color: #475569; }
+@media print { .slip-drop-overlay { display: none !important; } }
 </style>
 </head>
 <body>
@@ -1315,18 +1322,18 @@ function buildFileBaseName() {
 
 async function saveData() {
   const json = JSON.stringify(collectFormData(), null, 2);
-  const filename = `${buildFileBaseName()}.json`;
+  const filename = `${buildFileBaseName()}${SLIP_EXT}`; // 拡張子はこの伝票専用（以前は .json）
   try {
     if (window.showSaveFilePicker) {
       const handle = await window.showSaveFilePicker({
         suggestedName: filename,
-        types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }]
+        types: SLIP_SAVE_TYPES
       });
       const writable = await handle.createWritable();
       await writable.write(json);
       await writable.close();
     } else {
-      const blob = new Blob([json], { type: 'application/json' });
+      const blob = new Blob([json], { type: SLIP_MIME });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url; a.download = filename; a.click();
@@ -1341,21 +1348,19 @@ async function loadData() {
   try {
     let file;
     if (window.showOpenFilePicker) {
-      const [handle] = await window.showOpenFilePicker({
-        types: [{ description: 'JSON', accept: { 'application/json': ['.json'] } }]
-      });
+      const [handle] = await window.showOpenFilePicker({ types: SLIP_OPEN_TYPES });
       file = await handle.getFile();
     } else {
       file = await new Promise((resolve) => {
         const input = document.createElement('input');
         input.type = 'file';
-        input.accept = '.json,application/json';
+        input.accept = SLIP_EXT + ',.json,application/json';
         input.onchange = () => resolve(input.files[0]);
         input.click();
       });
     }
     if (!file) return;
-    applyFormData(JSON.parse(await file.text()));
+    await loadSlipFile(file, false);
   } catch (e) {
     if (e.name !== 'AbortError') alert('読み込みに失敗しました: ' + e.message);
   }
@@ -2416,7 +2421,109 @@ document.getElementById('account-modal').addEventListener('click', function(e) {
 });
 document.getElementById('kessan-modal').addEventListener('click', function(e) {
   if (e.target === this) closeKessanModal();
-});</script>
+});
+// ===== 保存ファイルをダブルクリック・ドロップで開く (2026-12-08、見積書アプリの .yquo と同じやり方) =====
+// 保存ファイルの拡張子をこの伝票専用の .yippan にする（中身は今までどおりJSON）。
+// .json のままだと、パソコンのほかのJSONまでアプリに関連付いてしまうため。以前の .json もこれまでどおり開ける。
+// ダブルクリックで開くのは、このアプリをインストール（PWA）したとき。関連付けは manifest.json の file_handlers。
+const SLIP_EXT = '.yippan';
+const SLIP_MIME = 'application/x-yudensha-ippan';
+const SLIP_LABEL = '支払伝票（一般管理費）';
+const SLIP_APP_ID = null; // 保存データの __app がこれと違えば開かない（null はチェックしない）
+const SLIP_SAVE_TYPES = [{ description: SLIP_LABEL + 'データ', accept: { [SLIP_MIME]: [SLIP_EXT] } }];
+const SLIP_OPEN_TYPES = [{ description: SLIP_LABEL + 'データ（' + SLIP_EXT + ' / 以前の .json）', accept: { [SLIP_MIME]: [SLIP_EXT], 'application/json': ['.json'] } }];
+
+function isSlipFileName(name) {
+  const n = String(name || '').toLowerCase();
+  return n.endsWith(SLIP_EXT) || n.endsWith('.json');
+}
+
+// 保存ファイルを開く共通の処理（「読み込む」ボタン・ドロップ・ダブルクリック起動）
+// ask=true（ドロップ・ダブルクリック）のときは、入力中の内容が置き換わるので確認を出す
+async function loadSlipFile(file, ask) {
+  if (!file) return;
+  if (!isSlipFileName(file.name)) {
+    alert('開けるのは' + SLIP_LABEL + 'の保存ファイル（' + SLIP_EXT + ' / .json）だけです。\n「' + file.name + '」は開けません。');
+    return;
+  }
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+  } catch (e) {
+    alert('読み込みに失敗しました（' + SLIP_LABEL + 'の保存ファイルではない可能性があります）: ' + e.message);
+    return;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    alert('「' + file.name + '」は' + SLIP_LABEL + 'の保存ファイルではありません。');
+    return;
+  }
+  if (data.kind === 'templates') {
+    alert('「' + file.name + '」はテンプレートのファイルです。\nテンプレートは「テンプレート」の画面の「読み込み」から取り込んでください。');
+    return;
+  }
+  if (SLIP_APP_ID && data.__app && data.__app !== SLIP_APP_ID) {
+    alert(SLIP_LABEL + 'アプリで保存したファイルではありません。');
+    return;
+  }
+  if (ask && !confirm('「' + file.name + '」を開きます。\n入力中の内容は置き換わります。よろしいですか？')) return;
+  applyFormData(data);
+}
+
+// インストールしたアプリ（PWA）で保存ファイルをダブルクリックしたとき、そのファイルを開く
+if ('launchQueue' in window) {
+  window.launchQueue.setConsumer(async (params) => {
+    if (!params.files || !params.files.length) return;
+    try {
+      const file = await params.files[0].getFile();
+      await loadSlipFile(file, true);
+    } catch (e) {
+      alert('ファイルを開けませんでした: ' + e.message);
+    }
+  });
+}
+
+// 画面のどこにでも保存ファイルをドロップして開けるようにする
+(function setupSlipFileDrop() {
+  const overlay = document.createElement('div');
+  overlay.className = 'slip-drop-overlay';
+  overlay.hidden = true;
+  overlay.innerHTML = '<div class="slip-drop-overlay-box">ここにドロップして開く<small>' + SLIP_LABEL + 'の保存ファイル（' + SLIP_EXT + ' / .json）</small></div>';
+  document.body.appendChild(overlay);
+  let depth = 0;
+  const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  window.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    overlay.hidden = false;
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) overlay.hidden = true;
+  });
+  window.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); // ブラウザがファイルを開いて画面が切り替わるのを防ぐ
+    depth = 0;
+    overlay.hidden = true;
+    const files = Array.from(e.dataTransfer.files || []);
+    if (!files.length) return;
+    if (files.length > 1) { alert('ドロップできるのは保存ファイル1つだけです。'); return; }
+    loadSlipFile(files[0], true);
+  });
+})();
+
+// インストール（PWA）できるようにする service worker（キャッシュはしない）。file:// で開いたときは登録しない
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+</script>
 <!-- 手動トリミングモーダル -->
 <div id="manual-crop-modal" class="modal-overlay" style="display:none;">
   <div class="manual-crop-box">
